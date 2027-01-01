@@ -4,7 +4,38 @@ from pathlib import Path
 from typing import Optional
 
 from media_repair.ffmpeg_utils import check_nvenc_available, find_binary, run_cmd
-from media_repair.schemas import HwAccelMode
+from media_repair.schemas import HwAccelMode, VideoCompressMode
+
+
+def build_video_compress_args(
+    mode: VideoCompressMode,
+    ffmpeg_bin: str,
+    hwaccel: HwAccelMode = HwAccelMode.AUTO,
+) -> list[str]:
+    """Return FFmpeg video encoder arguments for smart compression or lossless copy."""
+    if mode == VideoCompressMode.NONE:
+        return ["-c:v", "copy"]
+
+    use_nvenc = False
+    if hwaccel == HwAccelMode.NVENC:
+        use_nvenc = check_nvenc_available(ffmpeg_bin)
+    elif hwaccel == HwAccelMode.AUTO:
+        use_nvenc = check_nvenc_available(ffmpeg_bin)
+
+    if mode == VideoCompressMode.HEVC:
+        if use_nvenc:
+            return ["-c:v", "hevc_nvenc", "-cq", "23", "-preset", "p5", "-tag:v", "hvc1", "-pix_fmt", "yuv420p"]
+        return ["-c:v", "libx265", "-crf", "23", "-preset", "medium", "-tag:v", "hvc1", "-pix_fmt", "yuv420p"]
+
+    if mode == VideoCompressMode.AV1:
+        if use_nvenc:
+            return ["-c:v", "av1_nvenc", "-cq", "32", "-preset", "p5", "-pix_fmt", "yuv420p"]
+        return ["-c:v", "libsvtav1", "-crf", "32", "-preset", "6", "-pix_fmt", "yuv420p"]
+
+    # VideoCompressMode.H264
+    if use_nvenc:
+        return ["-c:v", "h264_nvenc", "-cq", "22", "-preset", "p5", "-pix_fmt", "yuv420p"]
+    return ["-c:v", "libx264", "-crf", "21", "-preset", "medium", "-pix_fmt", "yuv420p"]
 
 
 def remux_container(input_path: Path, output_path: Path, ffmpeg_bin: str) -> None:
