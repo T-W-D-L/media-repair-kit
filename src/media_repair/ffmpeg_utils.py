@@ -58,10 +58,14 @@ def check_nvenc_available(ffmpeg_bin: str) -> bool:
         return False
 
 
+def get_rnnoise_model_path() -> Optional[Path]:
+    """Return path to bundled RNNoise (.rnnn) model if present."""
+    model_path = Path(__file__).resolve().parent / "models" / "sh.rnnn"
+    if model_path.exists() and model_path.stat().st_size > 0:
+        return model_path
+    return None
+
+
 def check_deepfilternet_available() -> bool:
-    """Check if optional deepfilternet Python package is installed."""
-    try:
-        import df  # noqa: F401
-        return True
-    except ImportError:
-        return False
+    """Check if neural speech denoising (RNNoise model for FFmpeg arnndn) is ready."""
+    return get_rnnoise_model_path() is not None
