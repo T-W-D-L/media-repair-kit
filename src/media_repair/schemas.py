@@ -21,8 +21,16 @@ class RepairPreset(str, Enum):
     UNTRUNC = "untrunc"
     CHANNEL_FIX = "channel-fix"
     GENTLE = "gentle"
+    VOICE_CLEAN = "voice-clean"
     DENOISE_LIGHT = "denoise-light"
     DENOISE_AI = "denoise-ai"
+
+
+class VideoCompressMode(str, Enum):
+    NONE = "none"
+    HEVC = "hevc"
+    AV1 = "av1"
+    H264 = "h264"
 
 
 class HwAccelMode(str, Enum):
@@ -151,10 +159,15 @@ class VerificationResult(BaseModel):
     after_path: str
     before_errors: int
     after_errors: int
+    before_size_bytes: int = 0
+    after_size_bytes: int = 0
+    size_reduction_pct: Optional[float] = None
     before_lufs: Optional[float] = None
     after_lufs: Optional[float] = None
     before_true_peak_dbtp: Optional[float] = None
     after_true_peak_dbtp: Optional[float] = None
+    before_noise_floor_db: Optional[float] = None
+    after_noise_floor_db: Optional[float] = None
     before_duration: Optional[float] = None
     after_duration: Optional[float] = None
     passed: bool
