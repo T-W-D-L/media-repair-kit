@@ -214,5 +214,17 @@ def verify(
     )
 
 
+@app.command()
+def web(
+    host: str = typer.Option("127.0.0.1", "--host", help="監聽主機位址"),
+    port: int = typer.Option(8765, "--port", help="監聽連接埠"),
+) -> None:
+    """啟動地端網頁版介面，支援拖曳上傳、診斷、修復與前後試聽對比。"""
+    import uvicorn
+
+    console.print(f"[bold green]啟動地端網頁介面：[/bold green]http://{host}:{port}")
+    uvicorn.run("media_repair.web:app", host=host, port=port, reload=False)
+
+
 if __name__ == "__main__":
     app()
