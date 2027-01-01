@@ -14,11 +14,6 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-ai = [
-    "deepfilternet>=0.5.6",
-    "torch>=2.2.0",
-    "torchaudio>=2.2.0",
-]
 dev = [
     "pytest>=8.0.0",
     "httpx2>=0.28.0",
