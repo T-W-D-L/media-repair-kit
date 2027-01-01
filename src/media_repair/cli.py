@@ -19,7 +19,7 @@ from media_repair.pipeline import (
     repair_batch,
     verify_pair,
 )
-from media_repair.schemas import HwAccelMode, RepairPreset, Severity
+from media_repair.schemas import HwAccelMode, RepairPreset, Severity, VideoCompressMode
 
 app = typer.Typer(
     name="mediarepair",
@@ -64,9 +64,9 @@ def doctor() -> None:
         untrunc_bin or "僅在救援缺少 moov atom 的截斷 MP4/MOV 時需要",
     )
     table.add_row(
-        "DeepFilterNet3 (選配)",
+        "RNNoise AI 降噪 (arnndn)",
         "[green]OK[/green]" if df_ok else "[dim]NOT INSTALLED[/dim]",
-        "已就緒 (denoise-ai)" if df_ok else "僅在極重度雜訊時需要 (uv sync --extra ai)",
+        "已就緒 (denoise-ai)" if df_ok else "缺少 models/sh.rnnn 模型檔",
     )
     console.print(table)
 
@@ -148,7 +148,10 @@ def repair(
     preset: RepairPreset = typer.Option(RepairPreset.AUTO, "--preset", "-p", help="修復策略預設"),
     ref_file: Optional[Path] = typer.Option(None, "--ref-file", help="untrunc 所需的正常參考檔"),
     hwaccel: HwAccelMode = typer.Option(HwAccelMode.AUTO, "--hwaccel", help="轉碼硬體加速模式"),
-    atten_lim: float = typer.Option(15.0, "--atten-lim", help="DeepFilterNet 最大降噪衰減(dB)"),
+    compress: VideoCompressMode = typer.Option(
+        VideoCompressMode.NONE, "--compress", "-c", help="維持原畫質之影片壓縮模式 (none/hevc/av1/h264)"
+    ),
+    atten_lim: float = typer.Option(18.0, "--atten-lim", help="DeepFilterNet 最大降噪衰減(dB)"),
     no_resume: bool = typer.Option(False, "--no-resume", help="停用 manifest.jsonl 斷點續傳"),
 ) -> None:
     """執行容器修復與原聲保真增強，並自動驗證修復結果。"""
@@ -159,6 +162,7 @@ def repair(
         ref_file=ref_file,
         hwaccel=hwaccel,
         atten_lim_db=atten_lim,
+        compress=compress,
         resume=not no_resume,
     )
 
