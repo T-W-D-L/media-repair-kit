@@ -16,10 +16,13 @@ def test_web_index_and_inspect_repair_flow(
 
     client = TestClient(web.app)
 
-    # 1. Index HTML
+    # 1. Index HTML & Capabilities
     home = client.get("/")
     assert home.status_code == 200
     assert "media-repair-kit" in home.text
+    caps = client.get("/api/capabilities")
+    assert caps.status_code == 200
+    assert "deepfilternet_available" in caps.json()
 
     # 2. Upload & Inspect
     src = golden_media["quiet_mp4"]
@@ -30,10 +33,16 @@ def test_web_index_and_inspect_repair_flow(
     file_id = ins_data["file_id"]
     assert any(item["code"] == "TOO_QUIET" for item in ins_data["report"]["findings"])
 
-    # 3. Repair
+    # 3. Repair with voice-clean & hevc
     rep = client.post(
         "/api/repair",
-        data={"file_id": file_id, "preset": "auto", "hwaccel": "auto"},
+        data={
+            "file_id": file_id,
+            "preset": "voice-clean",
+            "compress": "hevc",
+            "atten_lim": "18",
+            "hwaccel": "auto",
+        },
     )
     assert rep.status_code == 200
     rep_data = rep.json()
