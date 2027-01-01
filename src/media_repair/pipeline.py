@@ -8,11 +8,12 @@ from typing import Optional
 from media_repair.advisor import build_diagnosis_report
 from media_repair.audio_enhance import enhance_audio
 from media_repair.container_repair import (
+    build_video_compress_args,
     remux_container,
     repair_with_untrunc,
     transcode_tolerant,
 )
-from media_repair.ffmpeg_utils import find_binary
+from media_repair.ffmpeg_utils import find_binary, run_cmd
 from media_repair.probe import inspect_file
 from media_repair.schemas import (
     DiagnosisReport,
@@ -20,6 +21,7 @@ from media_repair.schemas import (
     ManifestEntry,
     RepairPreset,
     VerificationResult,
+    VideoCompressMode,
 )
 
 SUPPORTED_MEDIA_EXTS = {
@@ -62,12 +64,20 @@ def verify_pair(before_path: Path, after_path: Path) -> VerificationResult:
     before_rep = diagnose_path(before_path)
     after_rep = diagnose_path(after_path)
 
+    b_size = before_path.stat().st_size
+    a_size = after_path.stat().st_size
+    size_red: Optional[float] = None
+    if b_size > 0:
+        size_red = round((1.0 - (a_size / b_size)) * 100.0, 2)
+
     b_err = before_rep.decode_scan.error_count
     a_err = after_rep.decode_scan.error_count
     b_lufs = before_rep.audio_metrics.integrated_lufs
     a_lufs = after_rep.audio_metrics.integrated_lufs
     b_tp = before_rep.audio_metrics.true_peak_dbtp
     a_tp = after_rep.audio_metrics.true_peak_dbtp
+    b_nf = before_rep.audio_metrics.noise_floor_db
+    a_nf = after_rep.audio_metrics.noise_floor_db
     b_dur = before_rep.format_info.duration
     a_dur = after_rep.format_info.duration
 
@@ -88,10 +98,15 @@ def verify_pair(before_path: Path, after_path: Path) -> VerificationResult:
         after_path=str(after_path),
         before_errors=b_err,
         after_errors=a_err,
+        before_size_bytes=b_size,
+        after_size_bytes=a_size,
+        size_reduction_pct=size_red,
         before_lufs=b_lufs,
         after_lufs=a_lufs,
         before_true_peak_dbtp=b_tp,
         after_true_peak_dbtp=a_tp,
+        before_noise_floor_db=b_nf,
+        after_noise_floor_db=a_nf,
         before_duration=b_dur,
         after_duration=a_dur,
         passed=passed,
@@ -138,7 +153,8 @@ def repair_single_file(
     preset: RepairPreset = RepairPreset.AUTO,
     ref_file: Optional[Path] = None,
     hwaccel: HwAccelMode = HwAccelMode.AUTO,
-    atten_lim_db: float = 15.0,
+    atten_lim_db: float = 18.0,
+    compress: VideoCompressMode = VideoCompressMode.NONE,
     verify: bool = True,
 ) -> ManifestEntry:
     """Inspect, repair, and verify a single media file non-destructively."""
@@ -204,7 +220,7 @@ def repair_single_file(
                 remux_container(current_input, staged_container, ffmpeg_bin)
                 current_input = staged_container
 
-        # Stage 2: Audio enhancement if needed (or fallback lossless copy if healthy)
+        # Stage 2: Audio enhancement if needed (or fallback compress / lossless copy)
         if audio_preset is not None and has_audio:
             enhance_audio(
                 current_input,
@@ -214,6 +230,30 @@ def repair_single_file(
                 plan=plan,
                 has_video=has_video,
                 atten_lim_db=atten_lim_db,
+                compress=compress,
+                hwaccel=hwaccel,
+            )
+        elif has_video and compress != VideoCompressMode.NONE:
+            v_args = build_video_compress_args(compress, ffmpeg_bin, hwaccel=hwaccel)
+            run_cmd(
+                [
+                    ffmpeg_bin,
+                    "-y",
+                    "-i",
+                    str(current_input),
+                    "-map",
+                    "0:v:0",
+                    "-map",
+                    "0:a?",
+                    *v_args,
+                    "-c:a",
+                    "copy",
+                    "-movflags",
+                    "+faststart",
+                    str(output_path),
+                ],
+                timeout=3600,
+                check=True,
             )
         elif container_action is None:
             # File was healthy; do a clean lossless copy to output_path
@@ -241,7 +281,8 @@ def repair_batch(
     preset: RepairPreset = RepairPreset.AUTO,
     ref_file: Optional[Path] = None,
     hwaccel: HwAccelMode = HwAccelMode.AUTO,
-    atten_lim_db: float = 15.0,
+    atten_lim_db: float = 18.0,
+    compress: VideoCompressMode = VideoCompressMode.NONE,
     resume: bool = True,
 ) -> list[ManifestEntry]:
     """Process a single file or directory with append-only manifest resumability."""
@@ -272,6 +313,7 @@ def repair_batch(
                 ref_file=ref_file,
                 hwaccel=hwaccel,
                 atten_lim_db=atten_lim_db,
+                compress=compress,
                 verify=True,
             )
             _append_manifest(manifest_path, entry)
