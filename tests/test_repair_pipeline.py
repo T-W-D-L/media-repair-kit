@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from media_repair.pipeline import diagnose_path, repair_batch, repair_single_file
-from media_repair.schemas import RepairPreset
+from media_repair.schemas import RepairPreset, VideoCompressMode
 
 
 def test_repair_quiet_mp4_preserves_video_and_boosts_lufs(
@@ -62,3 +62,34 @@ def test_batch_resume_idempotency(golden_media: dict[str, Path], tmp_path: Path)
     second_run = repair_batch(in_dir, out_dir, preset=RepairPreset.AUTO)
     assert len(second_run) == 1
     assert second_run[0].status == "skipped"
+
+
+def test_repair_voice_clean_and_hevc_compress(
+    golden_media: dict[str, Path], tmp_path: Path
+) -> None:
+    out_dir = tmp_path / "out_vc_hevc"
+    entry = repair_single_file(
+        golden_media["quiet_mp4"],
+        out_dir,
+        preset=RepairPreset.VOICE_CLEAN,
+        compress=VideoCompressMode.HEVC,
+    )
+    assert entry.status == "completed"
+    assert entry.verification is not None
+    assert entry.verification.passed is True
+    after_rep = diagnose_path(Path(entry.output_path))
+    assert after_rep.format_info.video_streams[0].codec_name == "hevc"
+
+
+def test_repair_denoise_ai_rnnoise(
+    golden_media: dict[str, Path], tmp_path: Path
+) -> None:
+    out_dir = tmp_path / "out_ai"
+    entry = repair_single_file(
+        golden_media["quiet_mp4"],
+        out_dir,
+        preset=RepairPreset.DENOISE_AI,
+    )
+    assert entry.status == "completed"
+    assert entry.verification is not None
+    assert entry.verification.passed is True
