@@ -8,8 +8,13 @@ from typing import Optional
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
 
+from media_repair.ffmpeg_utils import (
+    check_deepfilternet_available,
+    check_nvenc_available,
+    find_binary,
+)
 from media_repair.pipeline import diagnose_path, repair_single_file
-from media_repair.schemas import HwAccelMode, RepairPreset
+from media_repair.schemas import HwAccelMode, RepairPreset, VideoCompressMode
 
 WEB_WORKSPACE = Path.cwd() / "web_workspace"
 UPLOAD_DIR = WEB_WORKSPACE / "uploads"
@@ -153,20 +158,34 @@ HTML_PAGE = """<!DOCTYPE html>
         修復策略 (Preset)
         <select id="presetSelect">
           <option value="auto">auto（依診斷自動選擇最佳原聲方案）</option>
+          <option value="voice-clean">voice-clean（免AI精修：人聲頻段聚焦 + 句間底噪抑制）</option>
+          <option value="denoise-ai">denoise-ai（RNNoise 神經網路除噪，適合人聲外雜音）</option>
           <option value="gentle">gentle（原聲保真：去低頻風聲 + 拉升人聲 + -16 LUFS）</option>
           <option value="channel-fix">channel-fix（僅無損修復單邊無聲 / 反相抵銷）</option>
           <option value="denoise-light">denoise-light（中度背景雜訊溫和降噪）</option>
-          <option value="denoise-ai">denoise-ai（極重雜訊 DeepFilterNet3 選配）</option>
           <option value="remux">remux（僅無損重封裝 + faststart）</option>
           <option value="transcode">transcode（容錯轉碼為標準 H.264/AAC MP4）</option>
           <option value="untrunc">untrunc（救回缺 moov 截斷檔，需參考檔）</option>
         </select>
       </label>
       <label class="field">
+        影片壓縮 (維持原畫質/原聲)
+        <select id="compressSelect">
+          <option value="none">不壓縮（原畫質直通 -c:v copy）</option>
+          <option value="hevc">H.265 / HEVC（推薦：省 40%~65% 體積，高相容）</option>
+          <option value="av1">AV1（RTX 5060 硬體加速：極致省 55%~75% 體積）</option>
+          <option value="h264">H.264（最高相容：LINE / 舊裝置皆可播）</option>
+        </select>
+      </label>
+      <label class="field" id="attenWrapper" style="display:none;">
+        AI 降噪強度 (<span id="attenVal">18</span> dB)
+        <input type="range" id="attenRange" min="6" max="30" value="18" />
+      </label>
+      <label class="field">
         硬體加速
         <select id="hwaccelSelect">
           <option value="auto">auto（自動偵測 NVENC）</option>
-          <option value="cpu">cpu（libx264）</option>
+          <option value="cpu">cpu（CPU 編碼）</option>
           <option value="nvenc">nvenc（NVIDIA GPU）</option>
         </select>
       </label>
@@ -176,6 +195,7 @@ HTML_PAGE = """<!DOCTYPE html>
       </label>
       <button id="repairBtn" class="btn">開始修復</button>
     </div>
+    <div id="capBadge" style="margin-top:10px; font-size:0.84rem; color:var(--muted);"></div>
     <div id="repairStatus" class="status-msg hidden"></div>
   </div>
 
@@ -201,6 +221,24 @@ HTML_PAGE = """<!DOCTYPE html>
   const resultCard = document.getElementById("resultCard");
   const repairBtn = document.getElementById("repairBtn");
   const repairStatus = document.getElementById("repairStatus");
+
+  const presetSelect = document.getElementById("presetSelect");
+  const attenWrapper = document.getElementById("attenWrapper");
+  const attenRange = document.getElementById("attenRange");
+  const attenVal = document.getElementById("attenVal");
+
+  presetSelect.addEventListener("change", () => {
+    attenWrapper.style.display = presetSelect.value === "denoise-ai" ? "flex" : "none";
+  });
+  attenRange.addEventListener("input", () => {
+    attenVal.textContent = attenRange.value;
+  });
+
+  fetch("/api/capabilities").then(r => r.json()).then(cap => {
+    const df = cap.deepfilternet_available ? "RNNoise AI 降噪: 已就緒" : "RNNoise AI 降噪: 未就緒";
+    const nv = cap.nvenc_available ? "RTX NVENC 硬體壓縮: 已就緒" : "NVENC: CPU 模式";
+    document.getElementById("capBadge").textContent = `系統能力：${df} ｜ ${nv}`;
+  }).catch(() => {});
 
   dropzone.addEventListener("click", () => fileInput.click());
   dropzone.addEventListener("dragover", (e) => { e.preventDefault(); dropzone.classList.add("dragover"); });
@@ -277,6 +315,8 @@ HTML_PAGE = """<!DOCTYPE html>
     const fd = new FormData();
     fd.append("file_id", currentFileId);
     fd.append("preset", document.getElementById("presetSelect").value);
+    fd.append("compress", document.getElementById("compressSelect").value);
+    fd.append("atten_lim", document.getElementById("attenRange").value);
     fd.append("hwaccel", document.getElementById("hwaccelSelect").value);
     const refInput = document.getElementById("refFileInput");
     if (refInput.files.length) {
@@ -296,10 +336,20 @@ HTML_PAGE = """<!DOCTYPE html>
     }
   });
 
+  function fmtSize(bytes) {
+    if (!bytes) return "0 B";
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
   function renderResult(data) {
     const v = data.entry.verification;
+    const sizeText = v && v.before_size_bytes
+      ? `${fmtSize(v.before_size_bytes)} → ${fmtSize(v.after_size_bytes)} (${v.size_reduction_pct >= 0 ? '-' : '+'}${Math.abs(v.size_reduction_pct).toFixed(1)}%)`
+      : "N/A";
     const cards = [
       ["套用策略", `${data.entry.container_action_used || "-"} / ${data.entry.preset_used}`],
+      ["檔案大小變化", sizeText],
       ["解碼錯誤變化", v ? `${v.before_errors} → ${v.after_errors}` : "N/A"],
       ["響度變化 (LUFS)", v && v.before_lufs != null ? `${v.before_lufs.toFixed(1)} → ${v.after_lufs?.toFixed(1)} LUFS` : "N/A"],
       ["驗證結果", v ? (v.passed ? "PASS (通過)" : "需人工確認") : "完成"],
@@ -334,6 +384,15 @@ def index() -> HTMLResponse:
     return HTMLResponse(content=HTML_PAGE)
 
 
+@app.get("/api/capabilities")
+def api_capabilities() -> dict:
+    ffmpeg_bin = find_binary("ffmpeg")
+    return {
+        "deepfilternet_available": check_deepfilternet_available(),
+        "nvenc_available": check_nvenc_available(ffmpeg_bin) if ffmpeg_bin else False,
+    }
+
+
 @app.post("/api/inspect")
 async def api_inspect(file: UploadFile = File(...)) -> dict:
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
@@ -356,6 +415,8 @@ async def api_inspect(file: UploadFile = File(...)) -> dict:
 async def api_repair(
     file_id: str = Form(...),
     preset: RepairPreset = Form(RepairPreset.AUTO),
+    compress: VideoCompressMode = Form(VideoCompressMode.NONE),
+    atten_lim: float = Form(18.0),
     hwaccel: HwAccelMode = Form(HwAccelMode.AUTO),
     ref_file: Optional[UploadFile] = File(None),
 ) -> dict:
@@ -378,6 +439,8 @@ async def api_repair(
             preset=preset,
             ref_file=ref_path,
             hwaccel=hwaccel,
+            atten_lim_db=atten_lim,
+            compress=compress,
             verify=True,
         )
     except Exception as exc:
