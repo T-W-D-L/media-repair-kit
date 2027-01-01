@@ -9,6 +9,7 @@ build/
 .pytest_cache/
 .ruff_cache/
 repaired/
+web_workspace/
 *.mp4
 *.mov
 *.avi
