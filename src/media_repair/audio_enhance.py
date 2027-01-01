@@ -6,8 +6,9 @@ import tempfile
 from pathlib import Path
 from typing import Optional
 
-from media_repair.ffmpeg_utils import check_deepfilternet_available, run_cmd
-from media_repair.schemas import RepairPlan, RepairPreset
+from media_repair.container_repair import build_video_compress_args
+from media_repair.ffmpeg_utils import get_rnnoise_model_path, run_cmd
+from media_repair.schemas import HwAccelMode, RepairPlan, RepairPreset, VideoCompressMode
 
 
 def _build_channel_fix_filter(plan: RepairPlan) -> Optional[str]:
@@ -36,8 +37,12 @@ def _build_pre_filters(
     if preset == RepairPreset.CHANNEL_FIX:
         return filters
 
-    # Remove sub-80Hz rumble / wind / 60Hz hum harmonics without touching voice fundamentals
-    filters.append("highpass=f=80")
+    # Remove sub-90Hz rumble / wind / 60Hz hum harmonics without touching voice fundamentals
+    if preset == RepairPreset.VOICE_CLEAN:
+        filters.append("highpass=f=90")
+        filters.append("lowpass=f=12000")
+    else:
+        filters.append("highpass=f=80")
 
     if plan.needs_declip:
         filters.append("adeclip")
@@ -49,6 +54,20 @@ def _build_pre_filters(
     elif preset == RepairPreset.DENOISE_LIGHT:
         filters.append("afftdn=nr=16:nf=-25:tn=1")
         filters.append("speechnorm=e=8.0:r=0.00015:l=1")
+    if preset == RepairPreset.VOICE_CLEAN:
+        # Adaptive FFT denoise + speechnorm, followed by gentle post-norm gate for pauses
+        filters.append("afftdn=nr=18:nf=-28:tn=1")
+        filters.append("speechnorm=e=6.25:r=0.0001:l=1")
+        filters.append("agate=threshold=-48dB:ratio=2.0:attack=15:release=200")
+    elif preset == RepairPreset.DENOISE_AI:
+        model_path = get_rnnoise_model_path()
+        if not model_path:
+            raise RuntimeError("找不到 RNNoise 模型檔 (models/sh.rnnn)。")
+        # Escape Windows drive colon for FFmpeg filtergraph: C:/... -> C\:/...
+        escaped = str(model_path).replace("\\", "/").replace(":", "\\:")
+        filters.append("lowpass=f=12000")
+        filters.append(f"arnndn=m='{escaped}':mix=0.9")
+        filters.append("speechnorm=e=6.25:r=0.0001:l=1")
 
     return filters
 
@@ -96,47 +115,28 @@ def enhance_audio(
     preset: RepairPreset,
     plan: RepairPlan,
     has_video: bool,
-    atten_lim_db: float = 15.0,
+    atten_lim_db: float = 18.0,
+    compress: VideoCompressMode = VideoCompressMode.NONE,
+    hwaccel: HwAccelMode = HwAccelMode.AUTO,
 ) -> None:
-    """Enhance audio with original-voice preservation and video stream copy."""
+    """Enhance audio with original-voice preservation and optional smart video compression."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
     target_i = -16.0
     target_tp = -1.5
     target_lra = 11.0
 
     with tempfile.TemporaryDirectory(prefix="mediarepair_") as tmpdir:
-        tmp = Path(tmpdir)
+        _ = tmpdir
         working_audio_source = input_path
+        pre_filters = _build_pre_filters(preset, plan)
 
-        # Optional AI spectral filtering stage (non-generative)
+        # Allow denoise-ai mix tuning from atten_lim_db (6..30 dB -> mix 0.60..1.00)
         if preset == RepairPreset.DENOISE_AI:
-            raw_wav = tmp / "raw_48k.wav"
-            df_wav = tmp / "df_48k.wav"
-            ch_fix = _build_channel_fix_filter(plan)
-            extract_af = f"{ch_fix},highpass=f=80" if ch_fix else "highpass=f=80"
-            run_cmd(
-                [
-                    ffmpeg_bin,
-                    "-y",
-                    "-i",
-                    str(input_path),
-                    "-vn",
-                    "-af",
-                    extract_af,
-                    "-ar",
-                    "48000",
-                    "-c:a",
-                    "pcm_s16le",
-                    str(raw_wav),
-                ],
-                timeout=600,
-                check=True,
-            )
-            _run_deepfilternet_wav(raw_wav, df_wav, atten_lim_db=atten_lim_db)
-            working_audio_source = df_wav
-            pre_filters = ["speechnorm=e=6.25:r=0.0001:l=1"]
-        else:
-            pre_filters = _build_pre_filters(preset, plan)
+            mix_val = max(0.55, min(1.0, round(0.5 + (atten_lim_db / 60.0), 2)))
+            pre_filters = [
+                re.sub(r"mix=[\d.]+", f"mix={mix_val}", f) if f.startswith("arnndn=") else f
+                for f in pre_filters
+            ]
 
         pre_chain = ",".join(pre_filters)
 
@@ -169,6 +169,8 @@ def enhance_audio(
             else ["-c:a", "aac", "-b:a", "192k"]
         )
 
+        video_codec_args = build_video_compress_args(compress, ffmpeg_bin, hwaccel=hwaccel)
+
         if has_video and working_audio_source == input_path:
             args = [
                 ffmpeg_bin,
@@ -179,8 +181,7 @@ def enhance_audio(
                 "0:v:0",
                 "-map",
                 "0:a:0",
-                "-c:v",
-                "copy",
+                *video_codec_args,
                 "-af",
                 final_af,
                 *audio_codec_args,
@@ -198,8 +199,7 @@ def enhance_audio(
                 "0:v:0",
                 "-map",
                 "1:a:0",
-                "-c:v",
-                "copy",
+                *video_codec_args,
                 "-af",
                 final_af,
                 *audio_codec_args,
